@@ -2,6 +2,7 @@
 import { z } from "zod";
 import {
   getPreparationQueue,
+  getPreparationPerformance,
   updatePreparationStatus,
 } from "./preparation.service.js";
 
@@ -15,15 +16,18 @@ export function createPreparationController(station) {
   return {
     getQueue: async (req, res, next) => {
       try {
-        const items = await getPreparationQueue(
-          req.auth.restaurantId,
-          station
-        );
+        const restaurantId = req.auth.restaurantId;
+
+        const [items, performance] = await Promise.all([
+          getPreparationQueue(restaurantId, station),
+          getPreparationPerformance(restaurantId, station),
+        ]);
 
         return res.status(200).json({
           success: true,
           station,
           count: items.length,
+          performance,
           data: items,
         });
       } catch (error) {

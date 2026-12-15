@@ -5,12 +5,15 @@ import {
   getOrdersController,
   getOrderController,
   updateOrderStatusController,
+  getTableOrdersController,
+  createStaffOrderController,
 } from "./order-management.controller.js";
 
 import {
   orderIdParamsSchema,
   orderListQuerySchema,
   updateOrderStatusSchema,
+  createStaffOrderSchema,
 } from "./order-management.validation.js";
 
 import {
@@ -71,11 +74,23 @@ function validateBody(schema) {
 }
 
 router.use(authenticate);
+router.post(
+  "/",
+  authorize("OWNER", "ADMIN", "MANAGER", "CASHIER", "WAITER"),
+  validateBody(createStaffOrderSchema),
+  createStaffOrderController
+);
 
 router.get(
   "/",
   validateQuery(orderListQuerySchema),
   getOrdersController
+);
+
+
+router.get(
+  "/table/:tableId/current",
+  getTableOrdersController
 );
 
 router.get(

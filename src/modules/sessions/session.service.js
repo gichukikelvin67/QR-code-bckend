@@ -11,7 +11,8 @@ function createError(message, statusCode = 400) {
 export async function openDiningSession(
   restaurantId,
   userId,
-  tableId
+  tableId,
+  customerId = null
 ) {
   try {
     return await prisma.$transaction(
@@ -35,6 +36,30 @@ export async function openDiningSession(
             "This table is not available for a new session.",
             409
           );
+        }
+
+        let customer = null;
+
+        if (customerId) {
+          customer = await tx.customer.findFirst({
+            where: {
+              id: customerId,
+              restaurantId,
+              isActive: true,
+            },
+            select: {
+              id: true,
+              name: true,
+              phone: true,
+            },
+          });
+
+          if (!customer) {
+            throw createError(
+              "Active customer not found in this restaurant.",
+              404
+            );
+          }
         }
 
         const existingSession = await tx.diningSession.findFirst({
@@ -72,8 +97,16 @@ export async function openDiningSession(
         const session = await tx.diningSession.create({
           data: {
             tableId,
+            customerId: customer?.id ?? null,
           },
           include: {
+            customer: {
+              select: {
+                id: true,
+                name: true,
+                phone: true,
+              },
+            },
             table: {
               select: {
                 id: true,
@@ -98,6 +131,8 @@ export async function openDiningSession(
             tableNumber: table.tableNumber,
             sessionId: session.id,
             sessionStatus: session.status,
+            customerId: customer?.id ?? null,
+            customerName: customer?.name ?? null,
           },
         });
 
@@ -130,6 +165,13 @@ export async function getDiningSessions(restaurantId) {
       startedAt: "desc",
     },
     include: {
+      customer: {
+        select: {
+          id: true,
+          name: true,
+          phone: true,
+        },
+      },
       table: {
         select: {
           id: true,
@@ -151,6 +193,13 @@ export async function getDiningSessionById(restaurantId, sessionId) {
       },
     },
     include: {
+      customer: {
+        select: {
+          id: true,
+          name: true,
+          phone: true,
+        },
+      },
       table: {
         select: {
           id: true,
@@ -185,6 +234,13 @@ export async function closeDiningSession(
       },
       include: {
         table: true,
+        customer: {
+          select: {
+            id: true,
+            name: true,
+            phone: true,
+          },
+        },
       },
     });
 
@@ -206,6 +262,13 @@ export async function closeDiningSession(
         closedAt,
       },
       include: {
+        customer: {
+          select: {
+            id: true,
+            name: true,
+            phone: true,
+          },
+        },
         table: {
           select: {
             id: true,
@@ -237,6 +300,7 @@ export async function closeDiningSession(
         tableId: session.tableId,
         tableNumber: session.table.tableNumber,
         sessionId: session.id,
+        customerId: session.customerId,
         startedAt: session.startedAt,
         closedAt,
         sessionStatus: "CLOSED",

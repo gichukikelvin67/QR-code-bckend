@@ -1,6 +1,9 @@
 
 import prisma from "../../config/database.js";
 import { createAuditLog } from "../audits/audit.service.js";
+import {
+  findInventoryItemImage,
+} from "./inventory-image.service.js";
 
 const createError = (message, statusCode = 400) => {
   const error = new Error(message);
@@ -8,22 +11,37 @@ const createError = (message, statusCode = 400) => {
   return error;
 };
 
-const toDecimal = (value) => Number(value);
-
 const pagination = (page, limit) => ({
   skip: (page - 1) * limit,
   take: limit,
 });
-export const createInventoryCategory = async (restaurantId, userId, data) => {
+
+const numberValue = (value) => Number(value ?? 0);
+
+// --------------------------------------------------
+// INVENTORY CATEGORIES
+// --------------------------------------------------
+
+export const createInventoryCategory = async (
+  restaurantId,
+  userId,
+  data
+) => {
   const existing = await prisma.inventoryCategory.findFirst({
     where: {
       restaurantId,
-      name: { equals: data.name, mode: "insensitive" },
+      name: {
+        equals: data.name,
+        mode: "insensitive",
+      },
     },
   });
 
   if (existing) {
-    throw createError("An inventory category with this name already exists.", 409);
+    throw createError(
+      "An inventory category with this name already exists.",
+      409
+    );
   }
 
   return prisma.$transaction(async (tx) => {
@@ -54,11 +72,19 @@ export const createInventoryCategory = async (restaurantId, userId, data) => {
 
 export const listInventoryCategories = async (restaurantId) => {
   return prisma.inventoryCategory.findMany({
-    where: { restaurantId },
-    include: {
-      _count: { select: { items: true } },
+    where: {
+      restaurantId,
     },
-    orderBy: { name: "asc" },
+    include: {
+      _count: {
+        select: {
+          items: true,
+        },
+      },
+    },
+    orderBy: {
+      name: "asc",
+    },
   });
 };
 
@@ -69,30 +95,46 @@ export const updateInventoryCategory = async (
   data
 ) => {
   const category = await prisma.inventoryCategory.findFirst({
-    where: { id: categoryId, restaurantId },
+    where: {
+      id: categoryId,
+      restaurantId,
+    },
   });
 
   if (!category) {
     throw createError("Inventory category not found.", 404);
   }
 
-  if (data.name && data.name.toLowerCase() !== category.name.toLowerCase()) {
+  if (
+    data.name &&
+    data.name.toLowerCase() !== category.name.toLowerCase()
+  ) {
     const duplicate = await prisma.inventoryCategory.findFirst({
       where: {
         restaurantId,
-        name: { equals: data.name, mode: "insensitive" },
-        NOT: { id: categoryId },
+        name: {
+          equals: data.name,
+          mode: "insensitive",
+        },
+        NOT: {
+          id: categoryId,
+        },
       },
     });
 
     if (duplicate) {
-      throw createError("An inventory category with this name already exists.", 409);
+      throw createError(
+        "An inventory category with this name already exists.",
+        409
+      );
     }
   }
 
   return prisma.$transaction(async (tx) => {
     const updated = await tx.inventoryCategory.update({
-      where: { id: categoryId },
+      where: {
+        id: categoryId,
+      },
       data,
     });
 
@@ -114,8 +156,16 @@ export const updateInventoryCategory = async (
   });
 };
 
+// --------------------------------------------------
+// INVENTORY ITEMS
+// --------------------------------------------------
 
-export const createInventoryItem = async (restaurantId, userId, data) => {
+
+export const createInventoryItem = async (
+  restaurantId,
+  userId,
+  data
+) => {
   if (data.categoryId) {
     const category = await prisma.inventoryCategory.findFirst({
       where: {
@@ -126,19 +176,32 @@ export const createInventoryItem = async (restaurantId, userId, data) => {
     });
 
     if (!category) {
-      throw createError("Inventory category not found or inactive.", 404);
+      throw createError(
+        "Inventory category not found or inactive.",
+        404
+      );
     }
   }
 
   if (data.sku) {
     const duplicate = await prisma.inventoryItem.findFirst({
-      where: { restaurantId, sku: data.sku },
+      where: {
+        restaurantId,
+        sku: data.sku,
+      },
     });
 
     if (duplicate) {
-      throw createError("An inventory item with this SKU already exists.", 409);
+      throw createError(
+        "An inventory item with this SKU already exists.",
+        409
+      );
     }
   }
+
+  // Search for an appropriately licensed image before creating
+  // the item. A failed image search must not block creation.
+  const image = await findInventoryItemImage(data.name);
 
   const initialStock = Number(data.currentStock ?? 0);
 
@@ -150,10 +213,16 @@ export const createInventoryItem = async (restaurantId, userId, data) => {
         name: data.name,
         sku: data.sku ?? null,
         description: data.description ?? null,
+        imageUrl: image?.imageUrl ?? null,
+        imageSourceUrl: image?.imageSourceUrl ?? null,
+        imageAttribution: image?.imageAttribution ?? null,
         unit: data.unit,
         currentStock: initialStock,
         reorderLevel: data.reorderLevel ?? 0,
         costPerUnit: data.costPerUnit ?? 0,
+      },
+      include: {
+        category: true,
       },
     });
 
@@ -187,6 +256,8 @@ export const createInventoryItem = async (restaurantId, userId, data) => {
         unit: item.unit,
         initialStock,
         categoryId: item.categoryId,
+        hasImage: Boolean(item.imageUrl),
+        imageSourceUrl: item.imageSourceUrl,
       },
     });
 
@@ -195,7 +266,10 @@ export const createInventoryItem = async (restaurantId, userId, data) => {
 };
 
 
-export const listInventoryItems = async (restaurantId, filters) => {
+export const listInventoryItems = async (
+  restaurantId,
+  filters
+) => {
   const {
     search,
     categoryId,
@@ -207,10 +281,15 @@ export const listInventoryItems = async (restaurantId, filters) => {
 
   const where = {
     restaurantId,
+
     ...(categoryId ? { categoryId } : {}),
+
     ...(isActive !== undefined
-      ? { isActive: isActive === "true" }
+      ? {
+          isActive: isActive === "true",
+        }
       : {}),
+
     ...(search
       ? {
           OR: [
@@ -231,17 +310,23 @@ export const listInventoryItems = async (restaurantId, filters) => {
       : {}),
   };
 
-  // Fetch matching records before applying low-stock filtering.
+  // Prisma does not support comparing two model fields
+  // directly in this query, so low stock is filtered in JS.
   if (lowStock === "true") {
     const allItems = await prisma.inventoryItem.findMany({
       where,
-      include: { category: true },
-      orderBy: { name: "asc" },
+      include: {
+        category: true,
+      },
+      orderBy: {
+        name: "asc",
+      },
     });
 
     const filteredItems = allItems.filter(
       (item) =>
-        Number(item.currentStock) <= Number(item.reorderLevel)
+        numberValue(item.currentStock) <=
+        numberValue(item.reorderLevel)
     );
 
     const total = filteredItems.length;
@@ -261,13 +346,18 @@ export const listInventoryItems = async (restaurantId, filters) => {
   const [items, total] = await prisma.$transaction([
     prisma.inventoryItem.findMany({
       where,
-      include: { category: true },
-      orderBy: { name: "asc" },
-      skip: (page - 1) * limit,
-      take: limit,
+      include: {
+        category: true,
+      },
+      orderBy: {
+        name: "asc",
+      },
+      ...pagination(page, limit),
     }),
 
-    prisma.inventoryItem.count({ where }),
+    prisma.inventoryItem.count({
+      where,
+    }),
   ]);
 
   return {
@@ -281,17 +371,29 @@ export const listInventoryItems = async (restaurantId, filters) => {
   };
 };
 
-
-export const getInventoryItem = async (restaurantId, itemId) => {
+export const getInventoryItem = async (
+  restaurantId,
+  itemId
+) => {
   const item = await prisma.inventoryItem.findFirst({
-    where: { id: itemId, restaurantId },
+    where: {
+      id: itemId,
+      restaurantId,
+    },
     include: {
       category: true,
       recipeIngredients: {
-        include: { menuItem: true },
+        include: {
+          menuItem: true,
+        },
       },
       movements: {
-        orderBy: { createdAt: "desc" },
+        where: {
+          restaurantId,
+        },
+        orderBy: {
+          createdAt: "desc",
+        },
         take: 20,
       },
     },
@@ -311,7 +413,10 @@ export const updateInventoryItem = async (
   data
 ) => {
   const item = await prisma.inventoryItem.findFirst({
-    where: { id: itemId, restaurantId },
+    where: {
+      id: itemId,
+      restaurantId,
+    },
   });
 
   if (!item) {
@@ -328,24 +433,41 @@ export const updateInventoryItem = async (
     });
 
     if (!category) {
-      throw createError("Inventory category not found or inactive.", 404);
+      throw createError(
+        "Inventory category not found or inactive.",
+        404
+      );
     }
   }
 
   if (data.sku && data.sku !== item.sku) {
     const duplicate = await prisma.inventoryItem.findFirst({
-      where: { restaurantId, sku: data.sku },
+      where: {
+        restaurantId,
+        sku: data.sku,
+        NOT: {
+          id: itemId,
+        },
+      },
     });
 
     if (duplicate) {
-      throw createError("An inventory item with this SKU already exists.", 409);
+      throw createError(
+        "An inventory item with this SKU already exists.",
+        409
+      );
     }
   }
 
   return prisma.$transaction(async (tx) => {
     const updated = await tx.inventoryItem.update({
-      where: { id: itemId },
+      where: {
+        id: itemId,
+      },
       data,
+      include: {
+        category: true,
+      },
     });
 
     await createAuditLog({
@@ -361,22 +483,54 @@ export const updateInventoryItem = async (
         newName: updated.name,
         previousSku: item.sku,
         newSku: updated.sku,
-        previousReorderLevel: Number(item.reorderLevel),
-        newReorderLevel: Number(updated.reorderLevel),
+        previousReorderLevel: numberValue(item.reorderLevel),
+        newReorderLevel: numberValue(updated.reorderLevel),
+        previousCategoryId: item.categoryId,
+        newCategoryId: updated.categoryId,
       },
     });
 
     return updated;
   });
 };
-export const createSupplier = async (restaurantId, userId, data) => {
+
+// --------------------------------------------------
+// SUPPLIERS
+// --------------------------------------------------
+
+export const createSupplier = async (
+  restaurantId,
+  userId,
+  data
+) => {
+  const existing = await prisma.supplier.findFirst({
+    where: {
+      restaurantId,
+      name: {
+        equals: data.name,
+        mode: "insensitive",
+      },
+    },
+  });
+
+  if (existing) {
+    throw createError(
+      "A supplier with this name already exists.",
+      409
+    );
+  }
+
   return prisma.$transaction(async (tx) => {
-    
-const supplier = await createSupplier(
-  req.auth.restaurantId,
-  req.auth.userId,
-  req.body
-);
+    const supplier = await tx.supplier.create({
+      data: {
+        restaurantId,
+        name: data.name,
+        phone: data.phone ?? null,
+        email: data.email ?? null,
+        address: data.address ?? null,
+      },
+    });
+
     await createAuditLog({
       tx,
       restaurantId,
@@ -395,10 +549,15 @@ const supplier = await createSupplier(
     return supplier;
   });
 };
+
 export const listSuppliers = async (restaurantId) => {
   return prisma.supplier.findMany({
-    where: { restaurantId },
-    orderBy: { name: "asc" },
+    where: {
+      restaurantId,
+    },
+    orderBy: {
+      name: "asc",
+    },
   });
 };
 
@@ -408,21 +567,64 @@ export const updateSupplier = async (
   supplierId,
   data
 ) => {
-  const supplier = await updateSupplier(
-  req.auth.restaurantId,
-  req.auth.userId,
-  req.params.supplierId,
-  req.body
-);
+  const supplier = await prisma.supplier.findFirst({
+    where: {
+      id: supplierId,
+      restaurantId,
+    },
+  });
 
   if (!supplier) {
     throw createError("Supplier not found.", 404);
   }
 
+  if (
+    data.name &&
+    data.name.toLowerCase() !== supplier.name.toLowerCase()
+  ) {
+    const duplicate = await prisma.supplier.findFirst({
+      where: {
+        restaurantId,
+        name: {
+          equals: data.name,
+          mode: "insensitive",
+        },
+        NOT: {
+          id: supplierId,
+        },
+      },
+    });
+
+    if (duplicate) {
+      throw createError(
+        "A supplier with this name already exists.",
+        409
+      );
+    }
+  }
+
   return prisma.$transaction(async (tx) => {
     const updated = await tx.supplier.update({
-      where: { id: supplierId },
-      data,
+      where: {
+        id: supplierId,
+      },
+      data: {
+        ...(data.name !== undefined && {
+          name: data.name,
+        }),
+        ...(data.phone !== undefined && {
+          phone: data.phone,
+        }),
+        ...(data.email !== undefined && {
+          email: data.email,
+        }),
+        ...(data.address !== undefined && {
+          address: data.address,
+        }),
+        ...(data.isActive !== undefined && {
+          isActive: data.isActive,
+        }),
+      },
     });
 
     await createAuditLog({
@@ -436,6 +638,8 @@ export const updateSupplier = async (
       metadata: {
         previousName: supplier.name,
         newName: updated.name,
+        previousActiveStatus: supplier.isActive,
+        newActiveStatus: updated.isActive,
       },
     });
 
@@ -443,8 +647,15 @@ export const updateSupplier = async (
   });
 };
 
+// --------------------------------------------------
+// RECEIVE STOCK
+// --------------------------------------------------
 
-export const receiveStock = async (restaurantId, userId, data) => {
+export const receiveStock = async (
+  restaurantId,
+  userId,
+  data
+) => {
   return prisma.$transaction(async (tx) => {
     if (data.supplierId) {
       const supplier = await tx.supplier.findFirst({
@@ -456,7 +667,10 @@ export const receiveStock = async (restaurantId, userId, data) => {
       });
 
       if (!supplier) {
-        throw createError("Supplier not found or inactive.", 404);
+        throw createError(
+          "Supplier not found or inactive.",
+          404
+        );
       }
     }
 
@@ -489,9 +703,10 @@ export const receiveStock = async (restaurantId, userId, data) => {
         );
       }
 
-      const quantity = Number(line.quantity);
-      const unitCost = Number(line.unitCost);
-      const stockBefore = Number(item.currentStock);
+      const quantity = numberValue(line.quantity);
+      const unitCost = numberValue(line.unitCost);
+
+      const stockBefore = numberValue(item.currentStock);
       const stockAfter = stockBefore + quantity;
       const lineCost = quantity * unitCost;
 
@@ -508,9 +723,13 @@ export const receiveStock = async (restaurantId, userId, data) => {
       });
 
       await tx.inventoryItem.update({
-        where: { id: item.id },
+        where: {
+          id: item.id,
+        },
         data: {
-          currentStock: { increment: quantity },
+          currentStock: {
+            increment: quantity,
+          },
           costPerUnit: unitCost,
         },
       });
@@ -530,39 +749,51 @@ export const receiveStock = async (restaurantId, userId, data) => {
         },
       });
     }
+
     await createAuditLog({
-  tx,
-  restaurantId,
-  userId,
-  action: "INVENTORY_STOCK_RECEIVED",
-  resource: "STOCK_RECEIPT",
-  resourceId: receipt.id,
-  description: `Received stock under receipt ${receipt.id}`,
-  metadata: {
-    supplierId: data.supplierId ?? null,
-    reference: data.reference ?? null,
-    itemCount: data.items.length,
-    totalCost,
-  },
-});
+      tx,
+      restaurantId,
+      userId,
+      action: "INVENTORY_STOCK_RECEIVED",
+      resource: "STOCK_RECEIPT",
+      resourceId: receipt.id,
+      description: `Received stock under receipt ${receipt.id}`,
+      metadata: {
+        supplierId: data.supplierId ?? null,
+        reference: data.reference ?? null,
+        itemCount: data.items.length,
+        totalCost,
+      },
+    });
 
     return tx.stockReceipt.update({
-      where: { id: receipt.id },
+      where: {
+        id: receipt.id,
+      },
       data: {
         totalCost,
       },
       include: {
         supplier: true,
         items: {
-          include: { inventoryItem: true },
+          include: {
+            inventoryItem: true,
+          },
         },
       },
     });
   });
 };
 
+// --------------------------------------------------
+// STOCK ADJUSTMENTS
+// --------------------------------------------------
 
-export const adjustStock = async (restaurantId, userId, data) => {
+export const adjustStock = async (
+  restaurantId,
+  userId,
+  data
+) => {
   return prisma.$transaction(async (tx) => {
     const item = await tx.inventoryItem.findFirst({
       where: {
@@ -573,32 +804,45 @@ export const adjustStock = async (restaurantId, userId, data) => {
     });
 
     if (!item) {
-      throw createError("Inventory item not found or inactive.", 404);
+      throw createError(
+        "Inventory item not found or inactive.",
+        404
+      );
     }
 
-    const quantity = Number(data.quantity);
+    const quantity = numberValue(data.quantity);
 
     const decreasesStock = [
       "ADJUSTMENT_OUT",
       "WASTE",
     ].includes(data.type);
 
-    // Atomically update stock while preventing negative balances.
+    // Prevent stock from becoming negative.
     const updateResult = await tx.inventoryItem.updateMany({
       where: {
         id: item.id,
         restaurantId,
         isActive: true,
         ...(decreasesStock
-          ? { currentStock: { gte: quantity } }
+          ? {
+              currentStock: {
+                gte: quantity,
+              },
+            }
           : {}),
       },
       data: {
         currentStock: decreasesStock
-          ? { decrement: quantity }
-          : { increment: quantity },
+          ? {
+              decrement: quantity,
+            }
+          : {
+              increment: quantity,
+            },
         ...(data.unitCost !== undefined
-          ? { costPerUnit: data.unitCost }
+          ? {
+              costPerUnit: data.unitCost,
+            }
           : {}),
       },
     });
@@ -617,7 +861,7 @@ export const adjustStock = async (restaurantId, userId, data) => {
       },
     });
 
-    const stockAfter = Number(updatedItem.currentStock);
+    const stockAfter = numberValue(updatedItem.currentStock);
 
     const stockBefore = decreasesStock
       ? stockAfter + quantity
@@ -636,24 +880,25 @@ export const adjustStock = async (restaurantId, userId, data) => {
         performedBy: userId,
       },
     });
+
     await createAuditLog({
-  tx,
-  restaurantId,
-  userId,
-  action: "INVENTORY_STOCK_ADJUSTED",
-  resource: "INVENTORY_ITEM",
-  resourceId: item.id,
-  description: `Stock adjusted for ${updatedItem.name}`,
-  metadata: {
-    movementId: movement.id,
-    movementType: data.type,
-    quantity,
-    stockBefore,
-    stockAfter,
-    reference: data.reference ?? null,
-    notes: data.notes ?? null,
-  },
-});
+      tx,
+      restaurantId,
+      userId,
+      action: "INVENTORY_STOCK_ADJUSTED",
+      resource: "INVENTORY_ITEM",
+      resourceId: item.id,
+      description: `Stock adjusted for ${updatedItem.name}`,
+      metadata: {
+        movementId: movement.id,
+        movementType: data.type,
+        quantity,
+        stockBefore,
+        stockAfter,
+        reference: data.reference ?? null,
+        notes: data.notes ?? null,
+      },
+    });
 
     return {
       item: updatedItem,
@@ -662,24 +907,45 @@ export const adjustStock = async (restaurantId, userId, data) => {
   });
 };
 
+// --------------------------------------------------
+// STOCK MOVEMENT HISTORY
+// --------------------------------------------------
 
-export const listStockMovements = async (restaurantId, filters) => {
+export const listStockMovements = async (
+  restaurantId,
+  filters
+) => {
   const where = {
     restaurantId,
+
     ...(filters.inventoryItemId
-      ? { inventoryItemId: filters.inventoryItemId }
+      ? {
+          inventoryItemId: filters.inventoryItemId,
+        }
       : {}),
-    ...(filters.type ? { type: filters.type } : {}),
+
+    ...(filters.type
+      ? {
+          type: filters.type,
+        }
+      : {}),
   };
 
   const [movements, total] = await prisma.$transaction([
     prisma.stockMovement.findMany({
       where,
-      include: { inventoryItem: true },
-      orderBy: { createdAt: "desc" },
+      include: {
+        inventoryItem: true,
+      },
+      orderBy: {
+        createdAt: "desc",
+      },
       ...pagination(filters.page, filters.limit),
     }),
-    prisma.stockMovement.count({ where }),
+
+    prisma.stockMovement.count({
+      where,
+    }),
   ]);
 
   return {
@@ -693,17 +959,27 @@ export const listStockMovements = async (restaurantId, filters) => {
   };
 };
 
+// --------------------------------------------------
+// LOW STOCK ITEMS
+// --------------------------------------------------
+
 export const getLowStockItems = async (restaurantId) => {
   const items = await prisma.inventoryItem.findMany({
     where: {
       restaurantId,
       isActive: true,
     },
-    include: { category: true },
-    orderBy: { name: "asc" },
+    include: {
+      category: true,
+    },
+    orderBy: {
+      name: "asc",
+    },
   });
 
   return items.filter(
-    (item) => Number(item.currentStock) <= Number(item.reorderLevel)
+    (item) =>
+      numberValue(item.currentStock) <=
+      numberValue(item.reorderLevel)
   );
 };

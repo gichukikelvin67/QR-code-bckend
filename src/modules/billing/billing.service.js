@@ -314,8 +314,14 @@ export const getRestaurantBillById = async ({
             select: {
               id: true,
               orderId: true,
+              itemImageUrl:true,
               preparationStatus: true,
               station: true,
+              menuItem:{
+                select:{
+                  imageUrl:true,
+                }
+              }
             },
           },
         },
@@ -355,7 +361,16 @@ export const getRestaurantBillById = async ({
     throw createError("Bill not found", 404);
   }
 
-  return bill;
+  return{
+  ...bill,
+  items:bill.items.map((item)=>({
+    ...item,
+    itemImageUrl:
+    item.orderItem?.itemImageUrl ??
+    item.orderItem?.menuItem?.imageUrl ??
+    null,
+  })),
+  } 
 };
 
 export const splitBill = async ({
@@ -489,6 +504,10 @@ export const splitBill = async ({
           data: {
             restaurantId,
             sessionId: originalBill.sessionId,
+            //Preserve the original customer relationship
+            customerId:originalBill.customerId,
+            tabId:originalBill.tabId,
+            
             billNumber: generateBillNumber(),
             status: "OPEN",
             subtotal: newBillTotal,

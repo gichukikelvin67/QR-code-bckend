@@ -109,6 +109,7 @@ export async function createPublicOrder(
           id: true,
           name: true,
           price: true,
+          imageUrl:true,
           station:true,
         },
       });
@@ -140,6 +141,7 @@ export async function createPublicOrder(
         return {
           menuItemId: menuItem.id,
           itemName: menuItem.name,
+          itemImageUrl:menuItem.imageUrl ?? null,
           unitPrice: formatMoney(unitPriceCents),
           quantity: requestedItem.quantity,
           notes: requestedItem.notes ?? null,

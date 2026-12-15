@@ -290,6 +290,7 @@ export async function getCustomerTab(restaurantId, tabId) {
 }
 
 // Attach an existing unpaid bill to a customer tab.
+
 export async function attachBillToTab(
   restaurantId,
   userId,
@@ -322,9 +323,13 @@ export async function attachBillToTab(
         throw createError("Bill not found.", 404);
       }
 
-      if (bill.customerId !== tab.customerId) {
+      // A bill already assigned to another customer cannot be transferred.
+      if (
+        bill.customerId &&
+        bill.customerId !== tab.customerId
+      ) {
         throw createError(
-          "This bill does not belong to the customer assigned to this tab."
+          "This bill belongs to another customer."
         );
       }
 
@@ -333,7 +338,9 @@ export async function attachBillToTab(
       }
 
       if (!["OPEN", "PARTIALLY_PAID"].includes(bill.status)) {
-        throw createError("Only unpaid or partially paid bills can be attached.");
+        throw createError(
+          "Only unpaid or partially paid bills can be attached."
+        );
       }
 
       const outstanding = await getCustomerOutstanding(
@@ -342,7 +349,19 @@ export async function attachBillToTab(
         tab.customerId
       );
 
-      const customerLimit = new Prisma.Decimal(tab.customer.creditLimit);
+      // If the bill already belongs to this customer, its balance
+      // is included in outstanding. Otherwise, add it here.
+      const billAlreadyBelongsToCustomer =
+        bill.customerId === tab.customerId;
+
+      const projectedOutstanding = billAlreadyBelongsToCustomer
+        ? outstanding
+        : outstanding.plus(bill.balance);
+
+      const customerLimit = new Prisma.Decimal(
+        tab.customer.creditLimit
+      );
+
       const tabLimit = new Prisma.Decimal(tab.creditLimit);
 
       const effectiveLimit = Prisma.Decimal.min(
@@ -350,9 +369,10 @@ export async function attachBillToTab(
         tabLimit
       );
 
-      if (outstanding.gt(effectiveLimit)) {
+      if (projectedOutstanding.gt(effectiveLimit)) {
         throw createError(
-          `Attaching this bill would exceed the customer's credit limit of ${formatMoney(effectiveLimit)}.`
+          `Attaching this bill would exceed the available credit limit. Outstanding balance after attachment: ${formatMoney(projectedOutstanding)}. Credit limit: ${formatMoney(effectiveLimit)}.`,
+          409
         );
       }
 
@@ -361,7 +381,17 @@ export async function attachBillToTab(
           id: bill.id,
         },
         data: {
+          customerId: tab.customerId,
           tabId: tab.id,
+        },
+        include: {
+          customer: {
+            select: {
+              id: true,
+              name: true,
+              phone: true,
+            },
+          },
         },
       });
 
@@ -379,7 +409,7 @@ export async function attachBillToTab(
           billNumber: bill.billNumber,
           customerId: tab.customerId,
           billBalance: formatMoney(bill.balance),
-          customerOutstanding: formatMoney(outstanding),
+          projectedOutstanding: formatMoney(projectedOutstanding),
           creditLimit: formatMoney(effectiveLimit),
         },
       });
@@ -391,6 +421,7 @@ export async function attachBillToTab(
     }
   );
 }
+
 
 // Close a tab only when every linked bill is settled.
 export async function closeCustomerTab(

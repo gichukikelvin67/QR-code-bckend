@@ -137,6 +137,7 @@ model Restaurant {
   orderStatusHistory  OrderStatusHistory[]
   auditLogs           AuditLog[]
   customerTabs        CustomerTab[]
+  phoneVerifications  CustomerPhoneVerification[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -197,7 +198,11 @@ model DiningSession {
   tableId String
   status  DiningSessionStatus @default(OPEN)
 
-  orders Order[]
+  customerId String?
+  customer   Customer? @relation(fields: [customerId], references: [id], onDelete: Restrict)
+
+  orders             Order[]
+  phoneVerifications CustomerPhoneVerification[]
 
   startedAt DateTime        @default(now())
   closedAt  DateTime?
@@ -205,6 +210,7 @@ model DiningSession {
   table     RestaurantTable @relation(fields: [tableId], references: [id], onDelete: Restrict)
 
   @@index([tableId, status])
+  @@index([customerId, status])
 }
 
 model RefreshSession {
@@ -294,11 +300,14 @@ model OrderItem {
 
   // Snapshots preserve what the customer ordered,
   // even if the menu item is later renamed or removed.
-  itemName  String
-  unitPrice Decimal @db.Decimal(12, 2)
-  quantity  Int
-  notes     String?
-  lineTotal Decimal @db.Decimal(12, 2)
+  itemName             String
+  unitPrice            Decimal   @db.Decimal(12, 2)
+  quantity             Int
+  notes                String?
+  lineTotal            Decimal   @db.Decimal(12, 2)
+  itemImageUrl         String?
+  preparationStartedAt DateTime?
+  preparationReadyAt   DateTime?
 
   order    Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
   menuItem MenuItem? @relation(fields: [menuItemId], references: [id], onDelete: SetNull)
@@ -479,6 +488,7 @@ model Customer {
   restaurant Restaurant @relation(fields: [restaurantId], references: [id], onDelete: Restrict)
 
   bills          Bill[]
+  sessions       DiningSession[]
   loyaltyAccount LoyaltyAccount?
 
   createdAt   DateTime @default(now())
@@ -602,9 +612,12 @@ model InventoryItem {
   restaurantId String
   categoryId   String?
 
-  name        String
-  sku         String?
-  description String?
+  name             String
+  sku              String?
+  description      String?
+  imageUrl         String?
+  imageSourceUrl   String?
+  imageAttribution String?
 
   unit InventoryUnit
 
@@ -830,4 +843,25 @@ model CustomerTab {
   @@unique([restaurantId, tabNumber])
   @@index([restaurantId, status, createdAt])
   @@index([customerId, status])
+}
+
+model CustomerPhoneVerification {
+  id            String @id @default(uuid())
+  restaurantId  String
+  sessionId     String
+  phone         String
+  providerOtpId String @unique
+
+  expiresAt  DateTime
+  verifiedAt DateTime?
+  consumedAt DateTime?
+
+  restaurant Restaurant    @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  session    DiningSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([restaurantId, sessionId, phone])
+  @@index([expiresAt])
 }

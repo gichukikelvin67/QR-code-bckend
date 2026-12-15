@@ -5,19 +5,44 @@ import {
   getMpesaPaymentStatus,
 } from "./mpesa.service.js";
 
+import { stkPushSchema } from "./mpesa.validation.js";
+
 // Initiate an M-Pesa STK Push.
 export const initiateStkPushController = async (req, res, next) => {
   try {
+    const validation = stkPushSchema.safeParse(req.body);
+
+    if (!validation.success) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid STK Push request.",
+        errors: validation.error.issues.map((issue) => ({
+          field: issue.path.join("."),
+          message: issue.message,
+        })),
+      });
+    }
+
+    const {
+      billId,
+      phoneNumber,
+      amount,
+      idempotencyKey,
+    } = validation.data;
+
     const result = await initiateMpesaPayment({
       restaurantId: req.auth.restaurantId,
-      ...req.body,
+      billId,
+      phoneNumber,
+      amount,
+      idempotencyKey,
     });
 
     return res.status(result.duplicate ? 200 : 202).json({
       success: true,
       message: result.duplicate
-        ? "Existing M-Pesa payment returned"
-        : "M-Pesa STK Push initiated",
+        ? "Existing M-Pesa payment returned."
+        : "STK Push request accepted.",
       data: result,
     });
   } catch (error) {
@@ -36,7 +61,7 @@ export const queryStkPushController = async (req, res, next) => {
     if (!uuidRegex.test(paymentId)) {
       return res.status(400).json({
         success: false,
-        message: "Invalid payment ID",
+        message: "Invalid payment ID.",
       });
     }
 
@@ -47,7 +72,7 @@ export const queryStkPushController = async (req, res, next) => {
 
     return res.status(200).json({
       success: true,
-      message: "M-Pesa payment status checked",
+      message: "M-Pesa payment status checked.",
       data: result,
     });
   } catch (error) {
@@ -55,8 +80,11 @@ export const queryStkPushController = async (req, res, next) => {
   }
 };
 
-
-export const getMpesaPaymentStatusController = async (req, res, next) => {
+export const getMpesaPaymentStatusController = async (
+  req,
+  res,
+  next
+) => {
   try {
     const { paymentId } = req.params;
 
@@ -66,7 +94,7 @@ export const getMpesaPaymentStatusController = async (req, res, next) => {
     if (!uuidRegex.test(paymentId)) {
       return res.status(400).json({
         success: false,
-        message: "Invalid payment ID",
+        message: "Invalid payment ID.",
       });
     }
 
@@ -77,7 +105,7 @@ export const getMpesaPaymentStatusController = async (req, res, next) => {
 
     return res.status(200).json({
       success: true,
-      message: "M-Pesa payment retrieved successfully",
+      message: "M-Pesa payment retrieved successfully.",
       data: payment,
     });
   } catch (error) {

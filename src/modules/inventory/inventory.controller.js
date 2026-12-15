@@ -24,7 +24,7 @@ export const createInventoryCategoryController = async (req, res, next) => {
       req.body
     );
 
-    res.status(201).json({
+    return res.status(201).json({
       success: true,
       message: "Inventory category created.",
       data: category,
@@ -38,7 +38,10 @@ export const listInventoryCategoriesController = async (req, res, next) => {
   try {
     const categories = await listInventoryCategories(req.auth.restaurantId);
 
-    res.status(200).json({ success: true, data: categories });
+    return res.status(200).json({
+      success: true,
+      data: categories,
+    });
   } catch (error) {
     next(error);
   }
@@ -53,7 +56,7 @@ export const updateInventoryCategoryController = async (req, res, next) => {
       req.body
     );
 
-    res.status(200).json({
+    return res.status(200).json({
       success: true,
       message: "Inventory category updated.",
       data: category,
@@ -71,7 +74,7 @@ export const createInventoryItemController = async (req, res, next) => {
       req.body
     );
 
-    res.status(201).json({
+    return res.status(201).json({
       success: true,
       message: "Inventory item created.",
       data: item,
@@ -81,18 +84,23 @@ export const createInventoryItemController = async (req, res, next) => {
   }
 };
 
+
 export const listInventoryItemsController = async (req, res, next) => {
   try {
     const result = await listInventoryItems(
       req.auth.restaurantId,
-      req.query
+      res.locals.validatedQuery ?? req.query
     );
 
-    res.status(200).json({ success: true, ...result });
+    res.status(200).json({
+      success: true,
+      ...result,
+    });
   } catch (error) {
     next(error);
   }
 };
+
 
 export const getInventoryItemController = async (req, res, next) => {
   try {
@@ -101,7 +109,10 @@ export const getInventoryItemController = async (req, res, next) => {
       req.params.itemId
     );
 
-    res.status(200).json({ success: true, data: item });
+    return res.status(200).json({
+      success: true,
+      data: item,
+    });
   } catch (error) {
     next(error);
   }
@@ -116,7 +127,7 @@ export const updateInventoryItemController = async (req, res, next) => {
       req.body
     );
 
-    res.status(200).json({
+    return res.status(200).json({
       success: true,
       message: "Inventory item updated.",
       data: item,
@@ -130,10 +141,11 @@ export const createSupplierController = async (req, res, next) => {
   try {
     const supplier = await createSupplier(
       req.auth.restaurantId,
+      req.auth.userId,
       req.body
     );
 
-    res.status(201).json({
+    return res.status(201).json({
       success: true,
       message: "Supplier created.",
       data: supplier,
@@ -147,7 +159,10 @@ export const listSuppliersController = async (req, res, next) => {
   try {
     const suppliers = await listSuppliers(req.auth.restaurantId);
 
-    res.status(200).json({ success: true, data: suppliers });
+    return res.status(200).json({
+      success: true,
+      data: suppliers,
+    });
   } catch (error) {
     next(error);
   }
@@ -157,11 +172,12 @@ export const updateSupplierController = async (req, res, next) => {
   try {
     const supplier = await updateSupplier(
       req.auth.restaurantId,
+      req.auth.userId,
       req.params.supplierId,
       req.body
     );
 
-    res.status(200).json({
+    return res.status(200).json({
       success: true,
       message: "Supplier updated.",
       data: supplier,
@@ -179,7 +195,7 @@ export const receiveStockController = async (req, res, next) => {
       req.body
     );
 
-    res.status(201).json({
+    return res.status(201).json({
       success: true,
       message: "Stock received successfully.",
       data: receipt,
@@ -197,7 +213,7 @@ export const adjustStockController = async (req, res, next) => {
       req.body
     );
 
-    res.status(200).json({
+    return res.status(200).json({
       success: true,
       message: "Stock adjusted successfully.",
       data: result,
@@ -207,24 +223,29 @@ export const adjustStockController = async (req, res, next) => {
   }
 };
 
+
 export const listStockMovementsController = async (req, res, next) => {
   try {
     const result = await listStockMovements(
       req.auth.restaurantId,
-      req.query
+      res.locals.validatedQuery ?? req.query
     );
 
-    res.status(200).json({ success: true, ...result });
+    res.status(200).json({
+      success: true,
+      ...result,
+    });
   } catch (error) {
     next(error);
   }
 };
 
+
 export const getLowStockItemsController = async (req, res, next) => {
   try {
     const items = await getLowStockItems(req.auth.restaurantId);
 
-    res.status(200).json({
+    return res.status(200).json({
       success: true,
       count: items.length,
       data: items,

@@ -27,6 +27,19 @@ const envSchema = z.object({
   DARAJA_SHORTCODE: z.string().min(1),
   DARAJA_PASSKEY: z.string().min(1),
 
+CLOUDINARY_CLOUD_NAME: z.string().min(1),
+CLOUDINARY_API_KEY: z.string().min(1),
+CLOUDINARY_API_SECRET: z.string().min(1),
+
+  // OpenSMS phone verification
+  OPENSMS_API_KEY: z.string().optional(),
+
+  OPENSMS_BASE_URL: z
+    .string()
+    .url()
+    .default("https://api.opensms.io"),
+
+
   DARAJA_TRANSACTION_TYPE: z
     .enum([
       "CustomerPayBillOnline",

@@ -1,29 +1,63 @@
 
 import prisma from "../../config/database.js";
+
 import { createAuditLog } from "../audits/audit.service.js";
-import { reconcileMpesaPayment } from "./mpesa.service.js";
+
+import {
+  reconcileMpesaPayment,
+  attachMpesaReceipt,
+} from "./mpesa.service.js";
+
+// --------------------------------------------------
+// HELPERS
+// --------------------------------------------------
 
 const toCents = (value) => {
-  const [whole, fraction = ""] = String(value).split(".");
+  const stringValue = String(value);
 
-  return BigInt(whole) * 100n +
-    BigInt(fraction.padEnd(2, "0"));
+  if (!/^\d+(\.\d{1,2})?$/.test(stringValue)) {
+    throw new Error("Invalid callback monetary amount");
+  }
+
+  const [whole, fraction = ""] = stringValue.split(".");
+
+  return (
+    BigInt(whole) * 100n +
+    BigInt(fraction.padEnd(2, "0"))
+  );
 };
 
 const normalizePhone = (phone) => {
-  const digits = String(phone).replace(/\D/g, "");
+  const digits = String(phone ?? "").replace(/\D/g, "");
 
-  if (digits.startsWith("0")) {
+  if (/^0[17]\d{8}$/.test(digits)) {
     return `254${digits.slice(1)}`;
   }
 
-  return digits;
+  if (/^254[17]\d{8}$/.test(digits)) {
+    return digits;
+  }
+
+  throw new Error("Invalid callback phone number");
 };
 
-const getMetadata = (items = []) =>
-  Object.fromEntries(
-    items.map((item) => [item.Name, item.Value])
+const getMetadata = (items = []) => {
+  if (!Array.isArray(items)) {
+    return {};
+  }
+
+  return Object.fromEntries(
+    items
+      .filter(
+        (item) =>
+          item &&
+          typeof item.Name === "string" &&
+          item.Value !== undefined &&
+          item.Value !== null
+      )
+      .map((item) => [item.Name, item.Value])
   );
+};
 
 const updateCallbackEvent = async (eventId, data) => {
   await prisma.paymentCallbackEvent.update({
@@ -35,7 +69,10 @@ const updateCallbackEvent = async (eventId, data) => {
   });
 };
 
-// Audit failures must not prevent Safaricom callback acknowledgement.
+// --------------------------------------------------
+// AUDIT LOGGING
+// --------------------------------------------------
+
 const recordPaymentAudit = async ({
   payment,
   action,
@@ -53,9 +90,45 @@ const recordPaymentAudit = async ({
       metadata,
     });
   } catch (error) {
-    console.error("M-Pesa audit logging failed:", error);
+    console.error("M-Pesa audit logging failed:", {
+      message: error?.message,
+    });
   }
 };
+
+// --------------------------------------------------
+// CALLBACK REVIEW HELPER
+// --------------------------------------------------
+
+const markForReview = async ({
+  eventId,
+  payment,
+  reason,
+  description,
+  metadata = {},
+}) => {
+  await updateCallbackEvent(eventId, {
+    processingStatus: "REVIEW_REQUIRED",
+    processingError: reason,
+  });
+
+  if (payment) {
+    await recordPaymentAudit({
+      payment,
+      action: "MPESA_PAYMENT_REVIEW_REQUIRED",
+      description,
+      metadata: {
+        callbackEventId: eventId,
+        reason,
+        ...metadata,
+      },
+    });
+  }
+};
+
+// --------------------------------------------------
+// CALLBACK CONTROLLER
+// --------------------------------------------------
 
 export const mpesaCallbackController = async (req, res) => {
   let eventId;
@@ -63,39 +136,65 @@ export const mpesaCallbackController = async (req, res) => {
 
   try {
     const callback = req.body?.Body?.stkCallback;
+
     const checkoutRequestId =
       callback?.CheckoutRequestID || "UNKNOWN";
 
-    // Persist callback before attempting payment processing.
+    // --------------------------------------------------
+    // SAVE CALLBACK EVENT FIRST
+    // --------------------------------------------------
+
     const event = await prisma.paymentCallbackEvent.create({
       data: {
         checkoutRequestId,
         resultCode:
-          callback?.ResultCode !== undefined
+          callback?.ResultCode !== undefined &&
+          callback?.ResultCode !== null
             ? String(callback.ResultCode)
             : null,
         resultDesc: callback?.ResultDesc || null,
-        payload: req.body,
+        payload: req.body ?? {},
         processingStatus: "RECEIVED",
       },
     });
 
     eventId = event.id;
 
-    if (!callback?.CheckoutRequestID) {
+    // --------------------------------------------------
+    // VALIDATE CALLBACK STRUCTURE
+    // --------------------------------------------------
+
+    if (
+      !callback ||
+      typeof callback.CheckoutRequestID !== "string" ||
+      !callback.CheckoutRequestID.trim() ||
+      typeof callback.MerchantRequestID !== "string" ||
+      !callback.MerchantRequestID.trim() ||
+      callback.ResultCode === undefined ||
+      callback.ResultCode === null ||
+      !Number.isInteger(Number(callback.ResultCode))
+    ) {
       await updateCallbackEvent(eventId, {
         processingStatus: "FAILED",
-        processingError: "Invalid callback payload",
+        processingError: "Invalid STK callback structure",
       });
 
       return res.status(200).json({
         ResultCode: 0,
-        ResultDesc: "Callback recorded",
+        ResultDesc: "Callback recorded for investigation",
       });
     }
 
-    const { CheckoutRequestID, ResultCode, CallbackMetadata } =
-      callback;
+    const {
+      CheckoutRequestID,
+      MerchantRequestID,
+      ResultCode,
+      CallbackMetadata,
+    } = callback;
+
+    // --------------------------------------------------
+    // FIND PAYMENT
+    // --------------------------------------------------
 
     const payment = await prisma.payment.findUnique({
       where: {
@@ -120,7 +219,9 @@ export const mpesaCallbackController = async (req, res) => {
 
     await prisma.paymentCallbackEvent.update({
       where: { id: eventId },
-      data: { paymentId: payment.id },
+      data: {
+        paymentId: payment.id,
+      },
     });
 
     await recordPaymentAudit({
@@ -130,12 +231,60 @@ export const mpesaCallbackController = async (req, res) => {
       metadata: {
         callbackEventId: eventId,
         checkoutRequestId: CheckoutRequestID,
+        merchantRequestId: MerchantRequestID,
         resultCode: String(ResultCode),
       },
     });
 
-    // Already failed or reversed.
-    if (["FAILED", "REVERSED"].includes(payment.status)) {
+    // --------------------------------------------------
+    // VERIFY MERCHANT REQUEST ID
+    // --------------------------------------------------
+
+    if (
+      !payment.merchantRequestId ||
+      payment.merchantRequestId !== MerchantRequestID
+    ) {
+      await markForReview({
+        eventId,
+        payment,
+        reason:
+          "MerchantRequestID does not match the stored payment request",
+        description:
+          "M-Pesa callback request identifiers did not match.",
+        metadata: {
+          checkoutRequestId: CheckoutRequestID,
+          callbackMerchantRequestId: MerchantRequestID,
+          storedMerchantRequestId:
+            payment.merchantRequestId,
+        },
+      });
+
+      return res.status(200).json({
+        ResultCode: 0,
+        ResultDesc: "Callback recorded for investigation",
+      });
+    }
+
+    // --------------------------------------------------
+    // EXTRACT CALLBACK METADATA
+    // --------------------------------------------------
+
+    const metadata = getMetadata(
+      CallbackMetadata?.Item || []
+    );
+
+    const receipt =
+      metadata.MpesaReceiptNumber !== undefined
+        ? String(metadata.MpesaReceiptNumber)
+        : null;
+
+    // --------------------------------------------------
+    // ALREADY TERMINAL PAYMENT
+    // --------------------------------------------------
+
+    if (
+      ["FAILED", "REVERSED"].includes(payment.status)
+    ) {
       await updateCallbackEvent(eventId, {
         processingStatus: "DUPLICATE",
       });
@@ -143,7 +292,8 @@ export const mpesaCallbackController = async (req, res) => {
       await recordPaymentAudit({
         payment,
         action: "MPESA_CALLBACK_DUPLICATE",
-        description: "A callback was received for an already terminal payment.",
+        description:
+          "A callback was received for a payment already marked failed or reversed.",
         metadata: {
           callbackEventId: eventId,
           paymentStatus: payment.status,
@@ -156,55 +306,12 @@ export const mpesaCallbackController = async (req, res) => {
       });
     }
 
-    // Already completed.
-    if (payment.status === "COMPLETED") {
-      const metadata = getMetadata(
-        CallbackMetadata?.Item || []
-      );
-
-      const receipt = metadata.MpesaReceiptNumber;
-
-      if (receipt && !payment.transactionId) {
-        await prisma.payment.updateMany({
-          where: {
-            id: payment.id,
-            status: "COMPLETED",
-            transactionId: null,
-          },
-          data: {
-            transactionId: String(receipt),
-            reference: String(receipt),
-          },
-        });
-      }
-
-      await updateCallbackEvent(eventId, {
-        processingStatus: "DUPLICATE",
-      });
-
-      await recordPaymentAudit({
-        payment,
-        action: "MPESA_CALLBACK_DUPLICATE",
-        description: "A duplicate callback was received for a completed payment.",
-        metadata: {
-          callbackEventId: eventId,
-          paymentStatus: "COMPLETED",
-        },
-      });
-
-      return res.status(200).json({
-        ResultCode: 0,
-        ResultDesc: "Duplicate callback recorded",
-      });
-    }
+    // --------------------------------------------------
+    // VALIDATE SUCCESSFUL CALLBACK DETAILS
+    // --------------------------------------------------
 
     if (Number(ResultCode) === 0) {
-      const metadata = getMetadata(
-        CallbackMetadata?.Item || []
-      );
-
       const amount = metadata.Amount;
-      const receipt = metadata.MpesaReceiptNumber;
       const phoneNumber = metadata.PhoneNumber;
 
       if (
@@ -212,19 +319,15 @@ export const mpesaCallbackController = async (req, res) => {
         !receipt ||
         phoneNumber === undefined
       ) {
-        await updateCallbackEvent(eventId, {
-          processingStatus: "AWAITING_VERIFICATION",
-          processingError:
-            "Successful callback has incomplete transaction details",
-        });
-
-        await recordPaymentAudit({
+        await markForReview({
+          eventId,
           payment,
-          action: "MPESA_PAYMENT_REVIEW_REQUIRED",
-          description: "The successful callback contained incomplete transaction details.",
+          reason:
+            "Successful callback has incomplete transaction details",
+          description:
+            "Successful callback did not contain all required transaction details.",
           metadata: {
-            callbackEventId: eventId,
-            reason: "INCOMPLETE_CALLBACK_DETAILS",
+            checkoutRequestId: CheckoutRequestID,
           },
         });
 
@@ -234,24 +337,21 @@ export const mpesaCallbackController = async (req, res) => {
         });
       }
 
-      if (
-        toCents(amount) !== toCents(payment.amount) ||
-        normalizePhone(phoneNumber) !==
-          normalizePhone(payment.phoneNumber)
-      ) {
-        await updateCallbackEvent(eventId, {
-          processingStatus: "REVIEW_REQUIRED",
-          processingError:
-            "Callback amount or phone number does not match payment",
-        });
+      // --------------------------------------------------
+      // VERIFY AMOUNT
+      // --------------------------------------------------
 
-        await recordPaymentAudit({
+      if (toCents(amount) !== toCents(payment.amount)) {
+        await markForReview({
+          eventId,
           payment,
-          action: "MPESA_PAYMENT_REVIEW_REQUIRED",
-          description: "Callback details did not match the payment record.",
+          reason:
+            "Callback amount does not match the payment amount",
+          description:
+            "M-Pesa callback amount did not match the payment record.",
           metadata: {
-            callbackEventId: eventId,
-            reason: "PAYMENT_DETAILS_MISMATCH",
+            callbackAmount: String(amount),
+            expectedAmount: String(payment.amount),
           },
         });
 
@@ -261,108 +361,215 @@ export const mpesaCallbackController = async (req, res) => {
         });
       }
 
-      // Safaricom STK Query remains the verification source.
-      const reconciliation = await reconcileMpesaPayment({
-        restaurantId: payment.restaurantId,
-        paymentId: payment.id,
-      });
+      // --------------------------------------------------
+      // VERIFY PHONE NUMBER
+      // --------------------------------------------------
 
-      if (reconciliation.payment?.status === "COMPLETED") {
-        await prisma.payment.updateMany({
-          where: {
-            id: payment.id,
-            status: "COMPLETED",
-            transactionId: null,
-          },
-          data: {
-            transactionId: String(receipt),
-            reference: String(receipt),
+      if (
+        normalizePhone(phoneNumber) !==
+        normalizePhone(payment.phoneNumber)
+      ) {
+        await markForReview({
+          eventId,
+          payment,
+          reason:
+            "Callback phone number does not match the payment phone number",
+          description:
+            "M-Pesa callback phone number did not match the payment record.",
+          metadata: {
+            callbackPhone: normalizePhone(phoneNumber),
+            expectedPhone: normalizePhone(
+              payment.phoneNumber
+            ),
           },
         });
 
+        return res.status(200).json({
+          ResultCode: 0,
+          ResultDesc: "Callback recorded for investigation",
+        });
+      }
+
+      // --------------------------------------------------
+      // ALREADY COMPLETED: VERIFY RECEIPT CONSISTENCY
+      // --------------------------------------------------
+
+      if (payment.status === "COMPLETED") {
+        try {
+          await attachMpesaReceipt({
+            paymentId: payment.id,
+            receipt,
+          });
+        } catch (error) {
+          await markForReview({
+            eventId,
+            payment,
+            reason: error.message,
+            description:
+              "A duplicate successful callback contained a receipt that could not be attached.",
+            metadata: {
+              receipt,
+            },
+          });
+
+          return res.status(200).json({
+            ResultCode: 0,
+            ResultDesc: "Callback recorded for investigation",
+          });
+        }
+
         await updateCallbackEvent(eventId, {
-          processingStatus: "PROCESSED",
+          processingStatus: "DUPLICATE",
         });
 
         await recordPaymentAudit({
           payment,
-          action: "MPESA_PAYMENT_CONFIRMED",
-          description: "M-Pesa payment was confirmed through reconciliation.",
+          action: "MPESA_CALLBACK_DUPLICATE",
+          description:
+            "A duplicate successful callback was received for an already completed payment.",
           metadata: {
             callbackEventId: eventId,
-            paymentStatus: "COMPLETED",
-            verificationMethod: "STK_QUERY",
+            receipt,
           },
         });
-      } else {
-        await updateCallbackEvent(eventId, {
-          processingStatus: "AWAITING_VERIFICATION",
-          processingError:
+
+        return res.status(200).json({
+          ResultCode: 0,
+          ResultDesc: "Duplicate callback recorded",
+        });
+      }
+
+      // --------------------------------------------------
+      // RECONCILE WITH SAFARICOM
+      // --------------------------------------------------
+
+      const reconciliation =
+        await reconcileMpesaPayment({
+          restaurantId: payment.restaurantId,
+          paymentId: payment.id,
+        });
+
+      if (
+        reconciliation.payment?.status !== "COMPLETED"
+      ) {
+        await markForReview({
+          eventId,
+          payment,
+          reason:
             reconciliation.message ||
-            "Safaricom has not yet confirmed the payment",
-        });
-
-        await recordPaymentAudit({
-          payment,
-          action: "MPESA_PAYMENT_REVIEW_REQUIRED",
-          description: "M-Pesa payment is awaiting provider verification.",
+            "Safaricom has not confirmed successful payment",
+          description:
+            "Successful callback is awaiting independent payment reconciliation.",
           metadata: {
             callbackEventId: eventId,
-            paymentStatus:
+            reconciliationStatus:
               reconciliation.payment?.status || "UNKNOWN",
           },
         });
+
+        return res.status(200).json({
+          ResultCode: 0,
+          ResultDesc:
+            "Callback recorded; payment verification pending",
+        });
       }
-    } else {
-      // A callback failure alone does not determine final payment status.
-      const reconciliation = await reconcileMpesaPayment({
+
+      // --------------------------------------------------
+      // ATTACH VERIFIED RECEIPT
+      // --------------------------------------------------
+
+      await attachMpesaReceipt({
+        paymentId: payment.id,
+        receipt,
+      });
+
+      await updateCallbackEvent(eventId, {
+        processingStatus: "PROCESSED",
+        processingError: null,
+      });
+
+      await recordPaymentAudit({
+        payment,
+        action: "MPESA_PAYMENT_CONFIRMED",
+        description:
+          "M-Pesa payment was confirmed through reconciliation.",
+        metadata: {
+          callbackEventId: eventId,
+          paymentStatus: "COMPLETED",
+          receipt,
+          verificationMethod: "STK_QUERY_AND_CALLBACK_VALIDATION",
+        },
+      });
+
+      return res.status(200).json({
+        ResultCode: 0,
+        ResultDesc: "Callback successfully processed",
+      });
+    }
+
+    // --------------------------------------------------
+    // NON-SUCCESS CALLBACK
+    // --------------------------------------------------
+
+    // A callback failure alone does not determine final status.
+    const reconciliation =
+      await reconcileMpesaPayment({
         restaurantId: payment.restaurantId,
         paymentId: payment.id,
       });
 
-      const finalStatus = reconciliation.payment?.status;
+    const finalStatus =
+      reconciliation.payment?.status;
 
-      const confirmedFailure = ["FAILED", "REVERSED"].includes(
-        finalStatus
-      );
+    const confirmedFailure = ["FAILED", "REVERSED"].includes(
+      finalStatus
+    );
 
-      await updateCallbackEvent(eventId, {
-        processingStatus: confirmedFailure
-          ? "PROCESSED"
-          : "AWAITING_VERIFICATION",
-        processingError: reconciliation.message || null,
+    await updateCallbackEvent(eventId, {
+      processingStatus: confirmedFailure
+        ? "PROCESSED"
+        : "AWAITING_VERIFICATION",
+      processingError:
+        reconciliation.message || null,
+    });
+
+    if (confirmedFailure) {
+      await recordPaymentAudit({
+        payment,
+        action: "MPESA_PAYMENT_FAILED",
+        description:
+          "M-Pesa reconciliation confirmed an unsuccessful payment.",
+        metadata: {
+          callbackEventId: eventId,
+          paymentStatus: finalStatus,
+          verificationMethod: "STK_QUERY",
+          resultCode: String(ResultCode),
+        },
       });
-
-      if (confirmedFailure) {
-        await recordPaymentAudit({
-          payment,
-          action: "MPESA_PAYMENT_FAILED",
-          description: "M-Pesa reconciliation confirmed an unsuccessful payment.",
-          metadata: {
-            callbackEventId: eventId,
-            paymentStatus: finalStatus,
-            verificationMethod: "STK_QUERY",
-          },
-        });
-      } else {
-        await recordPaymentAudit({
-          payment,
-          action: "MPESA_PAYMENT_REVIEW_REQUIRED",
-          description: "M-Pesa callback reported failure but final status is not confirmed.",
-          metadata: {
-            callbackEventId: eventId,
-            paymentStatus: finalStatus || "UNKNOWN",
-          },
-        });
-      }
+    } else {
+      await recordPaymentAudit({
+        payment,
+        action: "MPESA_PAYMENT_REVIEW_REQUIRED",
+        description:
+          "M-Pesa callback reported failure but final payment status is not confirmed.",
+        metadata: {
+          callbackEventId: eventId,
+          paymentStatus: finalStatus || "UNKNOWN",
+          resultCode: String(ResultCode),
+        },
+      });
     }
 
     return res.status(200).json({
       ResultCode: 0,
-      ResultDesc: "Callback recorded and processed",
+      ResultDesc: "Callback recorded and reconciled",
     });
   } catch (error) {
-    console.error("M-Pesa callback processing error:", error);
+    console.error("M-Pesa callback processing error:", {
+      message: error?.message,
+      name: error?.name,
+      code: error?.code,
+    });
 
     if (eventId) {
       try {
@@ -373,7 +580,7 @@ export const mpesaCallbackController = async (req, res) => {
       } catch (loggingError) {
         console.error(
           "Callback event update failed:",
-          loggingError
+          loggingError?.message
         );
       }
     }
@@ -382,7 +589,8 @@ export const mpesaCallbackController = async (req, res) => {
       await recordPaymentAudit({
         payment: paymentForAudit,
         action: "MPESA_CALLBACK_PROCESSING_ERROR",
-        description: "An error occurred while processing an M-Pesa callback.",
+        description:
+          "An error occurred while processing an M-Pesa callback.",
         metadata: {
           callbackEventId: eventId || null,
           errorType: error.name || "UNKNOWN_ERROR",
@@ -390,6 +598,8 @@ export const mpesaCallbackController = async (req, res) => {
       });
     }
 
+    // Return a failure response so Safaricom can retry
+    // according to its callback delivery behavior.
     return res.status(500).json({
       ResultCode: 1,
       ResultDesc: "Callback processing failed",

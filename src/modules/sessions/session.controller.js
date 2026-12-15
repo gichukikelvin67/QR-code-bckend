@@ -11,7 +11,8 @@ export async function openSessionController(req, res, next) {
     const session = await openDiningSession(
       req.auth.restaurantId,
       req.auth.userId,
-      req.body.tableId
+      req.body.tableId,
+      req.body.customerId
     );
 
     res.status(201).json({

@@ -477,7 +477,6 @@ export async function getPaymentMethodsReport({
     methods,
   };
 }
-
 export async function getTopSellingItems({
   restaurantId,
   from,
@@ -489,12 +488,15 @@ export async function getTopSellingItems({
     Math.max(1, Math.trunc(Number(limit) || DEFAULT_TOP_ITEMS_LIMIT))
   );
 
+  // Aggregate sales using the existing order-item snapshots.
   const items = await prisma.orderItem.groupBy({
     by: ["menuItemId", "itemName"],
     where: {
       order: {
         restaurantId,
-        status: { not: "CANCELLED" },
+        status: {
+          not: "CANCELLED",
+        },
         ...getDateRange(from, to),
       },
     },
@@ -513,19 +515,62 @@ export async function getTopSellingItems({
     take: safeLimit,
   });
 
+  // Collect valid menu item IDs.
+  const menuItemIds = [
+    ...new Set(
+      items
+        .map((item) => item.menuItemId)
+        .filter(Boolean)
+    ),
+  ];
+
+  // Fetch images only from this restaurant's menu items.
+  const menuItems = menuItemIds.length > 0
+    ? await prisma.menuItem.findMany({
+        where: {
+          id: {
+            in: menuItemIds,
+          },
+          restaurantId,
+        },
+        select: {
+          id: true,
+          imageUrl: true,
+        },
+      })
+    : [];
+
+  // Build an image lookup.
+  const imageMap = new Map(
+    menuItems.map((menuItem) => [
+      menuItem.id,
+      menuItem.imageUrl,
+    ])
+  );
+
   return {
     period: getPeriod(from, to),
     limit: safeLimit,
+
     items: items.map((item) => ({
       menuItemId: item.menuItemId,
       itemName: item.itemName,
+
       quantitySold: item._sum.quantity ?? 0,
-      salesValue: money(item._sum.lineTotal ?? ZERO),
+
+      salesValue: money(
+        item._sum.lineTotal ?? ZERO
+      ),
+
       orderLines: item._count._all,
+
+      // Null means no current menu image is available.
+      imageUrl: item.menuItemId
+        ? imageMap.get(item.menuItemId) ?? null
+        : null,
     })),
   };
 }
-
 export async function getOrderPerformance({
   restaurantId,
   from,

@@ -30,7 +30,6 @@ import {
   inventoryIdParamsSchema,
   categoryIdParamsSchema,
   supplierIdParamsSchema,
-  stockReceiptIdParamsSchema,
   inventoryListQuerySchema,
   stockMovementQuerySchema,
 } from "./inventory.validation.js";
@@ -42,7 +41,11 @@ import {
 
 const router = Router();
 
-const managersOnly = authorize("OWNER", "ADMIN", "MANAGER");
+const managersOnly = authorize(
+  "OWNER",
+  "ADMIN",
+  "MANAGER"
+);
 
 const inventoryStaff = authorize(
   "OWNER",
@@ -51,8 +54,11 @@ const inventoryStaff = authorize(
   "INVENTORY_MANAGER"
 );
 
+
 const validate = (schema, source = "body") => (req, res, next) => {
-  const result = schema.safeParse(req[source]);
+  const result = schema.safeParse(
+    source === "query" ? req.query : req[source]
+  );
 
   if (!result.success) {
     return res.status(400).json({
@@ -62,13 +68,21 @@ const validate = (schema, source = "body") => (req, res, next) => {
     });
   }
 
-  req[source] = result.data;
+  // Express 5 query parameters are read-only.
+  // Store validated query data separately.
+  if (source === "query") {
+    res.locals.validatedQuery = result.data;
+  } else {
+    req[source] = result.data;
+  }
+
   next();
 };
 
+
 router.use(authenticate);
 
-// Categories
+// Inventory categories
 router.post(
   "/categories",
   managersOnly,
@@ -98,17 +112,18 @@ router.post(
   createInventoryItemController
 );
 
+// Keep low-stock route before the dynamic item route.
+router.get(
+  "/items/low-stock",
+  inventoryStaff,
+  getLowStockItemsController
+);
+
 router.get(
   "/items",
   inventoryStaff,
   validate(inventoryListQuerySchema, "query"),
   listInventoryItemsController
-);
-
-router.get(
-  "/items/low-stock",
-  inventoryStaff,
-  getLowStockItemsController
 );
 
 router.get(
@@ -148,7 +163,7 @@ router.patch(
   updateSupplierController
 );
 
-// Stock receiving and adjustments
+// Stock receipts and adjustments
 router.post(
   "/receipts",
   inventoryStaff,
@@ -163,7 +178,7 @@ router.post(
   adjustStockController
 );
 
-// Movement history
+// Stock movement history
 router.get(
   "/movements",
   inventoryStaff,

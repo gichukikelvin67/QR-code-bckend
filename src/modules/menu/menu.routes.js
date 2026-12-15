@@ -26,6 +26,12 @@ import {
 
 import { validate } from "../../middleware/validate.middleware.js";
 
+import menuImageUpload from "./menu-image.upload.js";
+
+import {
+  uploadMenuImage,
+} from "./menu-image.controller.js";
+
 const router = Router();
 
 const managersOnly = authorize(
@@ -48,6 +54,14 @@ const menuItemsQuerySchema = z.object({
 });
 
 router.use(authenticate);
+// MENU IMAGE UPLOAD
+
+router.post(
+  "/images",
+  managersOnly,
+  menuImageUpload.single("image"),
+  uploadMenuImage
+);
 
 // CATEGORIES
 
